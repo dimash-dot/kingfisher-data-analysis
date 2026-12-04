@@ -1,111 +1,175 @@
-import requests
+import argparse
 import csv
+import logging
+import time
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin  # Добавляем для работы с относительными URL
 
-# URL страницы, которую нужно парсить
-base_url = "https://kingfisher.kz/"  # Базовый URL
+from parsing_code.csv_schema import CSV_FIELDS
+from parsing_code.price_utils import parse_price
 
-# Отправка GET-запроса для получения страницы
-response = requests.get(base_url)
-soup = BeautifulSoup(response.content, "html.parser")
+BASE_URL = "https://kingfisher.kz/"
+DATA_DIR = Path(__file__).resolve().parents[1] / "data_raw"
+SNAPSHOT_PATH = DATA_DIR / "products.csv"
+DEFAULT_OUTPUT_PATH = DATA_DIR / "products_latest.csv"
+USER_AGENT = "KingfisherDataAnalysis/1.0 (educational project)"
 
-# Функция для извлечения категорий
-def extract_categories(soup):
-    categories = []
-    # Поиск всех категорий
-    category_elements = soup.find_all("li", class_="dropmenu")
 
-    for category in category_elements:
-        category_name = category.find("span").get_text(strip=True)
-        subcategories = extract_subcategories(category)
+def fetch_soup(session: requests.Session, url: str) -> BeautifulSoup:
+    response = session.get(url, timeout=20)
+    response.raise_for_status()
+    return BeautifulSoup(response.content, "html.parser")
 
-        categories.append({
-            "category": category_name,
-            "subcategories": subcategories
-        })
 
-    return categories
-
-# Функция для извлечения подкатегорий
-def extract_subcategories(category_element):
+def extract_subcategories(soup: BeautifulSoup) -> list[dict[str, str]]:
     subcategories = []
-    # Поиск всех подкатегорий в каждой категории
-    subcategory_elements = category_element.find("ul", class_="submenu").find_all("li")
+    for category_element in soup.find_all("li", class_="dropmenu"):
+        category_title = category_element.find("span")
+        submenu = category_element.find("ul", class_="submenu")
+        if category_title is None or submenu is None:
+            logging.warning("Skipping a category without a title or submenu")
+            continue
 
-    for subcategory in subcategory_elements:
-        # Проверяем, что тег <a> существует
-        link = subcategory.find("a")
-        if link:
+        category_name = category_title.get_text(strip=True)
+        for item in submenu.find_all("li"):
+            link = item.find("a", href=True)
+            if link is None:
+                continue
             subcategory_name = link.get_text(strip=True)
-            subcategory_url = link.get("href")
-            full_url = urljoin(base_url, subcategory_url)  # Создаем полный URL для подкатегории
-            subcategories.append({
-                "name": subcategory_name,
-                "url": full_url
-            })
-
+            if not subcategory_name:
+                continue
+            subcategories.append(
+                {
+                    "category": category_name,
+                    "name": subcategory_name,
+                    "url": urljoin(BASE_URL, link["href"]),
+                }
+            )
     return subcategories
 
-# Функция для извлечения продуктов из подкатегории
-def extract_products(subcategory_url):
+
+def extract_products(soup: BeautifulSoup) -> list[dict[str, str | None]]:
     products = []
-    response = requests.get(subcategory_url)
-    soup = BeautifulSoup(response.content, "html.parser")
+    for product in soup.find_all("span", class_="wrapperPad"):
+        title = product.find("a", class_="title")
+        name = title.get_text(strip=True) if title else ""
+        if not name:
+            logging.warning("Skipping a product card without a name")
+            continue
 
-    product_elements = soup.find_all("span", class_="wrapperPad")
+        description_element = product.find("span", class_="descript")
+        price_element = product.find("span", class_="new")
+        raw_price = price_element.get_text(strip=True) if price_element else None
+        try:
+            price = parse_price(raw_price)
+        except ValueError as exc:
+            logging.warning("Skipping invalid product price %r: %s", raw_price, exc)
+            price = None
 
-    for product in product_elements:
-        product_name = product.find("a", class_="title").get_text(strip=True) if product.find("a", class_="title") else "Без названия продукта"
-        product_description = product.find("span", class_="descript").get_text(strip=True) if product.find("span", class_="descript") else "Нет описания"
-        product_price = product.find("span", class_="new").get_text(strip=True) if product.find("span", class_="new") else "Цена не указана"
-
-        products.append({
-            "product_name": product_name,
-            "description": product_description,
-            "price": product_price
-        })
-
+        products.append(
+            {
+                "product_name": name,
+                "description": (
+                    description_element.get_text(strip=True)
+                    if description_element
+                    else ""
+                ),
+                "price": str(price) if price is not None else "",
+            }
+        )
     return products
 
-# Функция для записи данных в CSV файл
-def write_to_csv(data, filename="products.csv"):
-    # Определяем заголовки для CSV файла
-    headers = ["Категория", "Подкатегория", "Продукт", "Описание", "Цена"]
 
-    # Записываем данные в CSV файл
-    with open(filename, mode="w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=headers)
+def scrape(
+    max_subcategories: int,
+    delay_seconds: float,
+    output_path: Path,
+    all_subcategories: bool = False,
+) -> int:
+    if delay_seconds < 1:
+        raise ValueError("The delay between requests must be at least 1 second")
+    output_path = output_path.resolve()
+    if output_path == SNAPSHOT_PATH.resolve():
+        raise ValueError("Refusing to overwrite the fixed data_raw/products.csv snapshot")
+    if max_subcategories < 1 and not all_subcategories:
+        raise ValueError("max_subcategories must be a positive number")
 
-        # Записываем заголовок
-        writer.writeheader()
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    homepage = fetch_soup(session, BASE_URL)
+    subcategories = extract_subcategories(homepage)
+    selected = subcategories if all_subcategories else subcategories[:max_subcategories]
+    rows = []
 
-        # Записываем строки данных
-        for row in data:
-            writer.writerow(row)
-
-# Сбор всех данных
-all_data = []
-
-# Основной процесс парсинга
-categories = extract_categories(soup)
-
-# Для каждого подкатегории получаем список продуктов
-for category in categories:
-    for subcategory in category["subcategories"]:
-        subcategory_url = subcategory["url"]  # Теперь это полный URL
-        print(f"Обработка подкатегории: {subcategory['name']} с URL: {subcategory_url}")
-        products = extract_products(subcategory_url)
-
-        # Собираем данные для записи
+    for index, subcategory in enumerate(selected):
+        time.sleep(delay_seconds)
+        logging.info(
+            "Fetching subcategory %d/%d: %s",
+            index + 1,
+            len(selected),
+            subcategory["name"],
+        )
+        products = extract_products(fetch_soup(session, subcategory["url"]))
         for product in products:
-            all_data.append({
-                "Категория": category["category"],
-                "Подкатегория": subcategory["name"],
-                "Продукт": product["product_name"],
-                "Описание": product["description"],
-                "Цена": product["price"]
-            })
+            rows.append(
+                {
+                    "category": subcategory["category"],
+                    "subcategory": subcategory["name"],
+                    **product,
+                }
+            )
 
-# Запись данных в CSV файл
-write_to_csv(all_data)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", newline="", encoding="utf-8") as output_file:
+        writer = csv.DictWriter(output_file, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    logging.info("Wrote %d products to %s", len(rows), output_path)
+    return len(rows)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Collect products from Kingfisher.kz")
+    parser.add_argument(
+        "--max-subcategories",
+        type=int,
+        default=2,
+        help="maximum number of subcategories to visit (default: 2)",
+    )
+    parser.add_argument(
+        "--all-subcategories",
+        action="store_true",
+        help="explicitly visit every available subcategory",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=1.0,
+        help="pause between requests in seconds (minimum: 1)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT_PATH,
+        help="CSV output path; the fixed products.csv snapshot is never overwritten",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    try:
+        scrape(
+            max_subcategories=args.max_subcategories,
+            delay_seconds=args.delay,
+            output_path=args.output,
+            all_subcategories=args.all_subcategories,
+        )
+    except (OSError, requests.RequestException, ValueError) as exc:
+        parser.exit(status=1, message=f"Scraping failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
